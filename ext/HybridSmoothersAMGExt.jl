@@ -2,6 +2,7 @@ module HybridSmoothersAMGExt
 
 using HybridSmoothers
 using LinearAlgebra
+using SparseArrays: SparseMatrixCSC, rowvals, nonzeros, nzrange
 import AlgebraicMultigrid as AMG
 import KernelAbstractions as KA
 
@@ -20,17 +21,37 @@ function AMG.setup_smoother(config::HybridSmoothers.L1GSPrecBuilder{<: KA.CPU}, 
     # more effective as a multigrid smoother. L1-GS is preferred when parallelism
     # is the primary concern (GPU backends or many-core CPU with moderate anisotropy).
     partsize = max(1, n ÷ Threads.nthreads())
-    prec = config(A, partsize; sweep = HybridSmoothers.SymmetricSweep(), isSymA = false)
-    return HybridSmoother(A, prec, zeros(eltype(A), n), zeros(eltype(A), n))
+    hermitian = symmetry isa AMG.HermitianSymmetry
+    prec = config(A, partsize; sweep = HybridSmoothers.SymmetricSweep(), isSymA = hermitian && eltype(A) <: Real)
+    # A' gives row access to a Hermitian CSC matrix
+    return HybridSmoother(hermitian ? A' : A, prec, zeros(eltype(A), n), zeros(eltype(A), n))
 end
 
 function AMG.smooth!(x, s::HybridSmoother, b)
     for _ in 1:2
-        mul!(s.residual, s.A, x)
-        s.residual .-= b                                      # residual = A·x - b
+        residual!(s.residual, s.A, x, b)                      # residual = A·x - b
         ldiv!(s.correction, s.s, s.residual)                  # correction = P⁻¹·(A·x - b)
         x .-= s.correction                                    # x += P⁻¹·(b - A·x)
     end
+end
+
+function residual!(r, A, x, b)
+    mul!(r, A, x)
+    r .-= b
+    return r
+end
+
+function residual!(r, A::Adjoint{<:Any, <:SparseMatrixCSC}, x, b)
+    rows = rowvals(parent(A))
+    nzval = nonzeros(parent(A))
+    Threads.@threads for i in 1:size(A, 1)
+        acc = -b[i]
+        @inbounds for p in nzrange(parent(A), i)
+            acc += conj(nzval[p]) * x[rows[p]]
+        end
+        r[i] = acc
+    end
+    return r
 end
 
 function AMG.setup_smoother(config::HybridSmoothers.ChebyshevFourth, A, symmetry)
