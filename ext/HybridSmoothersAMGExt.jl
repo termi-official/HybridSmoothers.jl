@@ -20,11 +20,10 @@ function AMG.setup_smoother(config::HybridSmoothers.L1GSPrecBuilder{<: KA.CPU}, 
     # coupling crosses partition boundaries, sequential SSOR (AMG.GaussSeidel) is
     # more effective as a multigrid smoother. L1-GS is preferred when parallelism
     # is the primary concern (GPU backends or many-core CPU with moderate anisotropy).
-    partsize = max(1, n ÷ Threads.nthreads())
+    partsize = cld(n, Threads.nthreads())
     hermitian = symmetry isa AMG.HermitianSymmetry
     prec = config(A, partsize; sweep = HybridSmoothers.SymmetricSweep(), isSymA = hermitian && eltype(A) <: Real)
-    # A' gives row access to a Hermitian CSC matrix
-    return HybridSmoother(hermitian ? A' : A, prec, zeros(eltype(A), n), zeros(eltype(A), n))
+    return HybridSmoother(rowaccess(A, symmetry), prec, zeros(eltype(A), n), zeros(eltype(A), n))
 end
 
 function AMG.smooth!(x, s::HybridSmoother, b)
@@ -41,10 +40,13 @@ function residual!(r, A, x, b)
     return r
 end
 
+rowaccess(A, symmetry) = A
+rowaccess(A::SparseMatrixCSC, ::AMG.HermitianSymmetry) = A'
+
 function residual!(r, A::Adjoint{<:Any, <:SparseMatrixCSC}, x, b)
     rows = rowvals(parent(A))
     nzval = nonzeros(parent(A))
-    Threads.@threads for i in 1:size(A, 1)
+    Threads.@threads for i in eachindex(r)
         acc = -b[i]
         @inbounds for p in nzrange(parent(A), i)
             acc += conj(nzval[p]) * x[rows[p]]

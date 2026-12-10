@@ -26,14 +26,15 @@ AlgebraicMultigrid = "2"
 GPUArrays = "11.4.0"
 KernelAbstractions = "0.9.34"
 LinearSolve = "3, 4, 5"
-SparseMatricesCSR = "0.6"
+SparseMatricesCSR = "0.6.12"
 TimerOutputs = "0.5, 1"
 julia = "1.10"
 
 [extras]
+AlgebraicMultigrid = "2169fc97-5a83-5252-b627-83903c6c433c"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 SparseMatricesCSR = "a0a7dd2c-ebf4-11e9-1f05-cf50bc540ca1"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["Test", "Random", "SparseMatricesCSR"]
+test = ["Test", "Random", "SparseMatricesCSR", "AlgebraicMultigrid"]
