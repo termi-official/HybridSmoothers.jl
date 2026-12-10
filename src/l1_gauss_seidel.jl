@@ -414,17 +414,23 @@ abstract type AbstractDiagonalIndices end
 
 ## DiagonalIndices - for efficient CSC matrix access
 ## this code is adapted from iterativesolvers.jl
-struct DiagonalIndices{Ti <: Integer, VT <: AbstractVector{Ti}} <: AbstractDiagonalIndices
+struct DiagonalIndices{Ti <: Integer, VT <: AbstractVector{Ti}, VF <: AbstractVector} <: AbstractDiagonalIndices
     diag::VT
+    offpart::VF # ∑ⱼ |Aᵢⱼ| over the columns j outside the partition of row i
 end
 Adapt.@adapt_structure DiagonalIndices
 
-function DiagonalIndices(A::SparseMatrixCSC{Tv, Ti}) where {Tv, Ti}
+function DiagonalIndices(A::SparseMatrixCSC{Tv, Ti}, partsize::Integer) where {Tv, Ti}
     diag = Vector{Ti}(undef, A.n)
+    offpart = zeros(Tv, A.m)
 
     for col = 1:A.n
         r1 = Int(A.colptr[col])
         r2 = Int(A.colptr[col+1] - 1)
+        for p = r1:r2
+            row = A.rowval[p]
+            (row - 1) ÷ partsize == (col - 1) ÷ partsize || (offpart[row] += abs(A.nzval[p]))
+        end
         r1 = searchsortedfirst(A.rowval, col, r1, r2, Base.Order.Forward)
         if r1 > r2 || A.rowval[r1] != col || iszero(A.nzval[r1])
             throw(LinearAlgebra.SingularException(col))
@@ -432,7 +438,7 @@ function DiagonalIndices(A::SparseMatrixCSC{Tv, Ti}) where {Tv, Ti}
         diag[col] = r1
     end
 
-    DiagonalIndices(diag)
+    DiagonalIndices(diag, offpart)
 end
 
 @inline Base.getindex(d::DiagonalIndices, i::Int) = d.diag[i]
@@ -616,9 +622,9 @@ _choose_default_device_storage(::KA.GPU) = PackedBufferCache()
 
 # Helper to create diagonal indices based on format and symmetry
 # Symmetric CSC doesn't need diagonal indices - we can read row i from column i directly
-_create_diag_indices(A, ::CSCFormat, ::NonSymmetricMatrix) = DiagonalIndices(A)
-_create_diag_indices(A, ::CSCFormat, ::SymmetricMatrix) = NoDiagonalIndices()
-_create_diag_indices(A, ::CSRFormat, ::AbstractMatrixSymmetry) = NoDiagonalIndices()
+_create_diag_indices(A, ::CSCFormat, ::NonSymmetricMatrix, partsize) = DiagonalIndices(A, partsize)
+_create_diag_indices(A, ::CSCFormat, ::SymmetricMatrix, partsize) = NoDiagonalIndices()
+_create_diag_indices(A, ::CSRFormat, ::AbstractMatrixSymmetry, partsize) = NoDiagonalIndices()
 
 # first step of dispatching in precompution step is `_make_sweep_plan`,
 # which basically can take any permutation of `AbstractCacheStrategy` & `AbstractSweep`
@@ -628,7 +634,7 @@ function _make_sweep_plan(::ForwardSweep, ::MatrixViewCache, A, partitioning, is
     frmt = sparsemat_format_type(A)
 
     # Create diagonal indices (only needed for non-symmetric CSC)
-    diag = _create_diag_indices(A, frmt, symA)
+    diag = _create_diag_indices(A, frmt, symA, partitioning.partsize)
 
     (; backend) = partitioning
     A_adapted = adapt(backend, A)
@@ -646,7 +652,7 @@ function _make_sweep_plan(::BackwardSweep, ::MatrixViewCache, A, partitioning, i
     frmt = sparsemat_format_type(A)
 
     # Create diagonal indices (only needed for non-symmetric CSC)
-    diag = _create_diag_indices(A, frmt, symA)
+    diag = _create_diag_indices(A, frmt, symA, partitioning.partsize)
 
     (; backend) = partitioning
     A_adapted = adapt(backend, A)
@@ -664,7 +670,7 @@ function _make_sweep_plan(::SymmetricSweep, ::MatrixViewCache, A, partitioning, 
     frmt = sparsemat_format_type(A)
 
     # Create diagonal indices (only needed for non-symmetric CSC)
-    diag = _create_diag_indices(A, frmt, symA)
+    diag = _create_diag_indices(A, frmt, symA, partitioning.partsize)
 
     (; backend) = partitioning
     A_adapted = adapt(backend, A)
@@ -688,7 +694,7 @@ function _make_sweep_plan(::ForwardSweep, ::PackedBufferCache, A, partitioning, 
     N = size(A, 1)
 
     # Create diagonal indices (only needed for non-symmetric CSC)
-    diag = _create_diag_indices(A, frmt, symA)
+    diag = _create_diag_indices(A, frmt, symA, partitioning.partsize)
 
     (; backend) = partitioning
     A_adapted = adapt(backend, A)
@@ -735,7 +741,7 @@ function _make_sweep_plan(::BackwardSweep, ::PackedBufferCache, A, partitioning,
     N = size(A, 1)
 
     # Create diagonal indices (only needed for non-symmetric CSC)
-    diag = _create_diag_indices(A, frmt, symA)
+    diag = _create_diag_indices(A, frmt, symA, partitioning.partsize)
 
     (; backend) = partitioning
     A_adapted = adapt(backend, A)
@@ -782,7 +788,7 @@ function _make_sweep_plan(::SymmetricSweep, ::PackedBufferCache, A, partitioning
     N = size(A, 1)
 
     # Create diagonal indices (only needed for non-symmetric CSC)
-    diag = _create_diag_indices(A, frmt, symA)
+    diag = _create_diag_indices(A, frmt, symA, partitioning.partsize)
 
     (; backend) = partitioning
     A_adapted = adapt(backend, A)
@@ -1087,11 +1093,69 @@ end
     )
         (; k, actual_partsize, start_idx, end_idx) = part
         # `partsize` here is the kernel arg = nominal partsize
-        @inbounds for i in sweep_range(cache, start_idx, end_idx)
-            acc = _accumulate_from_cache(cache, y, i, k, partsize, actual_partsize, start_idx, end_idx)
-            y[i] = (y[i] - acc) / D_Dl1[i]
+        _sweep_partition!(y, cache, D_Dl1, k, partsize, actual_partsize, start_idx, end_idx)
+    end
+end
+
+@inline function _sweep_partition!(y, cache, D_Dl1, k, nominal_partsize, actual_partsize, start_idx, end_idx)
+    @inbounds for i in sweep_range(cache, start_idx, end_idx)
+        acc = _accumulate_from_cache(cache, y, i, k, nominal_partsize, actual_partsize, start_idx, end_idx)
+        y[i] = (y[i] - acc) / D_Dl1[i]
+    end
+    return nothing
+end
+
+# Non-symmetric CSC has no row access, so the triangular solves are column-oriented.
+@inline function _sweep_partition!(
+    y,
+    cache::BlockStrictLowerView{<:Any, NonSymmetricMatrix, CSCFormat},
+    D_Dl1,
+    k,
+    nominal_partsize,
+    actual_partsize,
+    start_idx,
+    end_idx,
+)
+    (; A, diag) = cache
+    colPtr = getcolptr(A)
+    rowVal = rowvals(A)
+    nzVal = getnzval(A)
+    @inbounds for j = start_idx:end_idx
+        yj = y[j] / D_Dl1[j]
+        y[j] = yj
+        for p = (diag[j]+1):(colPtr[j+1]-1)
+            i = rowVal[p]
+            i > end_idx && break
+            y[i] -= nzVal[p] * yj
         end
     end
+    return nothing
+end
+
+@inline function _sweep_partition!(
+    y,
+    cache::BlockStrictUpperView{<:Any, NonSymmetricMatrix, CSCFormat},
+    D_Dl1,
+    k,
+    nominal_partsize,
+    actual_partsize,
+    start_idx,
+    end_idx,
+)
+    (; A, diag) = cache
+    colPtr = getcolptr(A)
+    rowVal = rowvals(A)
+    nzVal = getnzval(A)
+    @inbounds for j = end_idx:-1:start_idx
+        yj = y[j] / D_Dl1[j]
+        y[j] = yj
+        for p = (diag[j]-1):-1:colPtr[j]
+            i = rowVal[p]
+            i < start_idx && break
+            y[i] -= nzVal[p] * yj
+        end
+    end
+    return nothing
 end
 
 # Row-wise diagonal and off-partition computation
@@ -1128,10 +1192,6 @@ function _diag_offpart_rowwise(
     return b, d
 end
 
-#TODO: not sure if this is optimal or not ?
-# Optimized using diagonal indices to reduce search range
-# For col < idx: A[idx,col] is below diagonal, search in [diag[col]+1, colPtr[col+1]-1]
-# For col > idx: A[idx,col] is above diagonal, search in [colPtr[col], diag[col]-1]
 function _diag_offpart(
     ::NonSymmetricMatrix,
     ::CSCFormat,
@@ -1141,78 +1201,7 @@ function _diag_offpart(
     part_start::Ti,
     part_end::Ti,
 ) where {Ti <: Integer}
-    colPtr = getcolptr(A)
-    rowVal = rowvals(A)
-    nzVal = getnzval(A)
-    Tv = eltype(nzVal)
-    b = zero(Tv)
-    d = zero(Tv)
-
-    ncols = length(colPtr) - 1
-
-    @inbounds b = nzVal[diag[idx]] # diagonal element A[idx,idx]
-
-    # Process columns before idx (element A[idx,col] is below diagonal)
-    @inbounds for col = 1:(idx-1)
-        # Only accumulate off-partition elements
-        col < part_start || col > part_end || continue
-
-        diag_idx = diag[col]
-        p_lo = diag_idx + 1  # Below diagonal (i.e. has higher row index :D)
-        p_hi = colPtr[col+1] - 1
-
-        # Early exit if no elements below diagonal
-        p_lo > p_hi && continue
-
-        # Binary search for row idx in reduced range
-        if rowVal[p_lo] <= idx && rowVal[p_hi] >= idx
-            left, right = p_lo, p_hi
-            while left <= right
-                mid = (left + right) >> 1
-                row = rowVal[mid]
-                if row < idx
-                    left = mid + 1
-                elseif row > idx
-                    right = mid - 1
-                else
-                    d += abs(nzVal[mid])
-                    break
-                end
-            end
-        end
-    end
-
-    # Process columns after idx (element A[idx,col] is above diagonal)
-    @inbounds for col = (idx+1):ncols
-        # Only accumulate off-partition elements
-        col < part_start || col > part_end || continue
-
-        diag_idx = diag[col]
-        p_lo = colPtr[col]
-        p_hi = diag_idx - 1  # Above diagonal
-
-        # Early exit if no elements above diagonal
-        p_lo > p_hi && continue
-
-        # Binary search for row idx in reduced range
-        if rowVal[p_lo] <= idx && rowVal[p_hi] >= idx
-            left, right = p_lo, p_hi
-            while left <= right
-                mid = (left + right) >> 1
-                row = rowVal[mid]
-                if row < idx
-                    left = mid + 1
-                elseif row > idx
-                    right = mid - 1
-                else
-                    d += abs(nzVal[mid])
-                    break
-                end
-            end
-        end
-    end
-
-    return b, d
+    return getnzval(A)[diag[idx]], diag.offpart[idx]
 end
 
 function _diag_offpart(
@@ -1610,62 +1599,6 @@ function _accumulate_lower_from_matrix(
     _accumulate_lower_rowwise(getrowptr(A), colvals(A), getnzval(A), y, i, start_idx)
 end
 
-# CSC format (non-symmetric): Unified binary search with diagonal indices
-# col_range: columns to iterate over
-# search_range_fn: (colPtr, col, diag_idx) -> (p_lo, p_hi) search bounds
-function _accumulate_triangular_csc_binsearch(
-    A,
-    y,
-    i,
-    col_range,
-    diag::DiagonalIndices,
-    search_range_fn::F,
-) where {F}
-    colPtr = getcolptr(A)
-    rowVal = rowvals(A)
-    nzVal = getnzval(A)
-
-    acc = zero(eltype(y))
-    @inbounds for col in col_range
-        diag_idx = diag[col]
-        p_lo, p_hi = search_range_fn(colPtr, col, diag_idx)
-
-        # Binary search for row i in reduced range
-        if p_lo <= p_hi && rowVal[p_lo] <= i && rowVal[p_hi] >= i
-            left, right = p_lo, p_hi
-            while left <= right
-                mid = (left + right) >> 1
-                if rowVal[mid] < i
-                    left = mid + 1
-                elseif rowVal[mid] > i
-                    right = mid - 1
-                else
-                    acc += nzVal[mid] * y[col]
-                    break
-                end
-            end
-        end
-    end
-    return acc
-end
-
-# CSC format (non-symmetric): dispatch to unified binary search
-function _accumulate_lower_from_matrix(
-    A,
-    ::CSCFormat,
-    y,
-    i,
-    start_idx,
-    end_idx,
-    diag::DiagonalIndices,
-    ::NonSymmetricMatrix,
-)
-    col_range = start_idx:min(i-1, end_idx)
-    search_range_fn = (colPtr, col, diag_idx) -> (diag_idx + 1, colPtr[col+1] - 1)
-    _accumulate_triangular_csc_binsearch(A, y, i, col_range, diag, search_range_fn)
-end
-
-
 # CSC format (symmetric): row i = column i, so use row-wise access
 function _accumulate_lower_from_matrix(
     A,
@@ -1681,21 +1614,6 @@ function _accumulate_lower_from_matrix(
 end
 
 ## Upper triangular accumulation ##
-function _accumulate_upper_from_matrix(
-    A,
-    ::CSCFormat,
-    y,
-    i,
-    start_idx,
-    end_idx,
-    diag::DiagonalIndices,
-    ::NonSymmetricMatrix,
-)
-    col_range = (i+1):end_idx
-    search_range_fn = (colPtr, col, diag_idx) -> (colPtr[col], diag_idx - 1)
-    _accumulate_triangular_csc_binsearch(A, y, i, col_range, diag, search_range_fn)
-end
-
 # Row-wise upper accumulation - works for CSR and symmetric CSC
 function _accumulate_upper_rowwise(indPtr, indices, nzVal, y, i, end_idx)
     acc = zero(eltype(y))

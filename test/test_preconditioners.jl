@@ -1,6 +1,7 @@
 using LinearSolve, SparseArrays, SparseMatricesCSR
 using KernelAbstractions
 using TimerOutputs
+using Random
 using LinearAlgebra: Symmetric, norm, tril, triu, diag, I
 import HybridSmoothers: _apply_sweep!
 
@@ -361,6 +362,19 @@ end
             P = builder(A, partsize; sweep = ForwardSweep(), cache_strategy = PackedBufferCache())
             @test P.sweep.op.D_DL1 ≈ D_Dl1_exp
             @test P.sweep.op.L.SLbuffer ≈ SLbuffer_exp
+        end
+
+        @testset "Non-Symmetric CSC matches CSR" begin
+            n = 200
+            B = sprand(Random.MersenneTwister(1), n, n, 0.05) + 10.0I
+            B_csr = SparseMatrixCSR(B)
+            b = rand(Random.MersenneTwister(2), n)
+            builder = L1GSPrecBuilder(KernelAbstractions.CPU(); chunks = 3)
+            for sweep in (ForwardSweep(), BackwardSweep(), SymmetricSweep()), partsize in (1, 7, n)
+                P_csc = builder(B, partsize; sweep, cache_strategy = MatrixViewCache())
+                P_csr = builder(B_csr, partsize; sweep, cache_strategy = MatrixViewCache())
+                @test P_csc \ b ≈ P_csr \ b
+            end
         end
     end
     @testset "Solution with LinearSolve" begin
